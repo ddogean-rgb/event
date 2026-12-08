@@ -26,10 +26,13 @@ if [ -z "$VITE_SUPABASE_URL" ] || [ -z "$VITE_SUPABASE_ANON_KEY" ]; then
 fi
 
 # --- Client (Vite + React, npm): install deps and build into client/dist/ ---
+# NOTE: render.yaml sets NODE_ENV=production, and npm omits devDependencies
+# under it — but the client build needs vite/typescript (devDeps). Force them
+# in with --include=dev so the build works on Render exactly as locally.
 if [ -f client/package-lock.json ]; then
-  npm --prefix client ci
+  npm --prefix client ci --include=dev
 else
-  npm --prefix client install
+  npm --prefix client install --include=dev
 fi
 npm --prefix client run build
 

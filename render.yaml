@@ -1,0 +1,55 @@
+# Render Blueprint — "event" marketplace
+# One free web service serving the API + the built client (same origin).
+# Docs: https://render.com/docs/blueprint-spec
+#
+# RUNTIME CHOICE (verified against Render docs, 2026-12-08):
+# Render has no separate "bun" runtime label — the JavaScript/TypeScript
+# native runtime is `node`, and it ships Bun preinstalled (available at
+# build AND run time; version pinned with BUN_VERSION, default 1.4.5).
+# So: runtime `node`, build/start commands use `bun` directly. No Bun
+# install script, no Docker image, no Node fallback needed. The server runs
+# from TypeScript source with Bun (`bun run server/src/index.ts`).
+# Sources: https://render.com/docs/language-support
+#          https://render.com/docs/deploy-elysiajs
+#          https://render.com/changelog/added-native-support-for-bun
+
+services:
+  - type: web
+    name: event
+    runtime: node
+    region: oregon # same region as the Supabase project (us-west-2, Oregon)
+    plan: free # $0 — no card required, no paid add-ons
+    buildCommand: sh scripts/render-build.sh
+    startCommand: sh scripts/render-start.sh
+    healthCheckPath: /api/health
+    envVars:
+      # Toolchain pins (Render defaults would also work; pinned for reproducibility)
+      - key: NODE_VERSION
+        value: "22" # only used for npm + the Vite client build
+      - key: BUN_VERSION
+        value: 1.4.4 # must match the Bun used in local dev; bump deliberately
+      - key: NODE_ENV
+        value: production
+      # --- Secrets: sync: false = value is entered in the Render dashboard
+      # when the Blueprint is applied, and is NEVER stored in this file. ---
+      - key: DATABASE_URL
+        sync: false # Supabase Postgres connection string (session pooler)
+      - key: SUPABASE_URL
+        sync: false # Supabase project URL
+      - key: SUPABASE_ANON_KEY
+        sync: false # Supabase anon (public) key
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false # Supabase service_role key — server-side only
+      # --- Client build-time vars ---
+      # VITE_API_URL defaults to '/api' (same origin: the server serves the
+      # client). VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY are NOT listed
+      # here: scripts/render-build.sh derives them from SUPABASE_URL /
+      # SUPABASE_ANON_KEY at build time, so only the 4 secrets above need
+      # to be set in the dashboard. If the client ever needs different
+      # values, add them here (or in the dashboard) and they win:
+      # - key: VITE_SUPABASE_URL
+      #   sync: false
+      # - key: VITE_SUPABASE_ANON_KEY
+      #   sync: false
+      - key: VITE_API_URL
+        value: /api

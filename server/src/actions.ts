@@ -97,8 +97,35 @@ const VERIFICATION_RESEND_COOLDOWN_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_WINDOW_MS = 60 * 60 * 1000;
 
-const iso = (ms: number | null | undefined): string | null =>
-  ms == null ? null : new Date(ms).toISOString();
+const iso = (v: number | Date | null | undefined): string | null =>
+  v == null ? null : v instanceof Date ? v.toISOString() : new Date(v).toISOString();
+
+/**
+ * Live `profiles.role` → app account type. The pre-existing value
+ * 'fornecedor' (supplier) means the same as 'empresa' for the app.
+ */
+function mapRole(role: string | null): "cliente" | "empresa" {
+  return role === "fornecedor" || role === "empresa" ? "empresa" : "cliente";
+}
+
+type ListingRow = typeof schema.listings.$inferSelect;
+
+/**
+ * Price in cents for a listing row. New listings always carry
+ * price_cents; the 3 pre-existing rows only have price_amount (reais,
+ * numeric) — fall back to it so they price correctly if ever linked
+ * to a company.
+ */
+function listingPriceCents(l: ListingRow): number {
+  if (l.priceCents != null) return l.priceCents;
+  if (l.priceAmount != null) return Math.round(Number(l.priceAmount) * 100);
+  return 0;
+}
+
+/** Kind for a listing row. Pre-existing rows have no kind — default to rental. */
+function listingKind(l: ListingRow): "aluguel" | "servico" | "venda" {
+  return l.kind === "servico" || l.kind === "venda" ? l.kind : "aluguel";
+}
 
 function isPlanActive(c: {
   plan: string;
@@ -173,10 +200,10 @@ type UserRow = typeof schema.profiles.$inferSelect;
 function toUserOut(u: UserRow) {
   return {
     id: u.id,
-    name: u.name,
-    email: u.email,
+    name: u.fullName ?? "",
+    email: u.email ?? "",
     phone: u.phone,
-    accountType: u.accountType as "cliente" | "empresa",
+    accountType: mapRole(u.role),
     emailVerified: u.emailVerifiedAt != null,
     emailVerifiedAt: iso(u.emailVerifiedAt),
   };
@@ -233,6 +260,34 @@ async function assertDateAvailable(
   }
 }
 
+/**
+ * The live `messages`/`reviews` tables link each row to a booking
+ * (booking_id). When the user already has a booking for the listing,
+ * return its id so the insert carries the real value; otherwise null
+ * (booking_id is nullable after the migration relaxes it — a chat or a
+ * review exists before any booking, so no real id can be supplied).
+ * Never fabricates a booking.
+ */
+async function bookingIdForChat(
+  ex: Executor,
+  userId: string,
+  listingId: number | null | undefined,
+): Promise<number | null> {
+  if (listingId == null) return null;
+  const rows = await ex
+    .select({ id: schema.bookings.id })
+    .from(schema.bookings)
+    .where(
+      and(
+        eq(schema.bookings.userId, userId),
+        eq(schema.bookings.listingId, listingId),
+      ),
+    )
+    .orderBy(desc(schema.bookings.id))
+    .limit(1);
+  return rows[0]?.id ?? null;
+}
+
 const COMPANY_REPLIES = [
   "Olá! Obrigado pelo contato. Temos disponibilidade — pode me passar a data do seu evento?",
   "Perfeito! Para essa data conseguimos atender. Quer que eu monte uma proposta com tudo incluso?",
@@ -277,7 +332,9 @@ async function loadCatalog(db: Db) {
       hasActivePlan: isPlanActive(c),
     })),
     listings: listingRows.flatMap((l) => {
-      const company = byId.get(l.companyId);
+      // Pre-existing rows have company_id NULL (no `event` company) —
+      // they stay invisible in the catalog until linked to a company.
+      const company = l.companyId == null ? undefined : byId.get(l.companyId);
       if (!company) return [];
       const agg = aggByListing.get(l.id);
       const galleryKeys = l.gallery ? l.gallery.split(",").filter(Boolean) : [];
@@ -294,13 +351,13 @@ async function loadCatalog(db: Db) {
           companyPlanExpiresAt: iso(company.planExpiresAt),
           title: l.title,
           category: l.category,
-          kind: l.kind as "aluguel" | "servico" | "venda",
-          priceCents: l.priceCents,
-          unit: l.unit,
-          city: l.city,
+          kind: listingKind(l),
+          priceCents: listingPriceCents(l),
+          unit: l.unit ?? "por evento",
+          city: l.city ?? l.location ?? "",
           neighborhood: l.neighborhood,
-          lat: l.lat != null ? l.lat / 1e6 : null,
-          lng: l.lng != null ? l.lng / 1e6 : null,
+          lat: l.latitude ?? null,
+          lng: l.longitude ?? null,
           imageKey: l.imageKey,
           gallery: l.imageKey
             ? [l.imageKey, ...galleryKeys.filter((k) => k !== l.imageKey)]
@@ -312,8 +369,10 @@ async function loadCatalog(db: Db) {
           rating:
             agg && agg.count > 0
               ? Math.round((agg.sum / agg.count) * 10) / 10
-              : company.ratingX10 / 10,
-          reviewsCount: agg ? agg.count : 0,
+              : l.rating != null
+                ? Math.round(l.rating * 10) / 10
+                : company.ratingX10 / 10,
+          reviewsCount: agg ? agg.count : (l.reviewsCount ?? 0),
         },
       ];
     }),
@@ -441,15 +500,19 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
           priceCents: Math.round(args.priceReais * 100),
           unit: args.unit,
           city: args.city,
+          // Live `location` column (free text, e.g. "São Paulo, SP") —
+          // kept in sync with city for anything reading the table directly.
+          location: args.city,
           neighborhood: args.neighborhood?.trim() ? args.neighborhood.trim() : null,
-          lat: null,
-          lng: null,
+          latitude: null,
+          longitude: null,
           imageKey: null,
           gallery: "",
           cancellationPolicy: args.cancellationPolicy?.trim() ?? "",
           description: args.description,
           occasions: args.occasions.join(","),
           featured: 0,
+          ownerId: user.id,
         })
         .returning({ id: schema.listings.id });
       const row = result[0];
@@ -474,7 +537,10 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
       const out = items.flatMap((item) => {
         const listing = listingById.get(item.listingId);
         if (!listing) return [];
-        const company = companyById.get(listing.companyId);
+        const company =
+          listing.companyId == null
+            ? undefined
+            : companyById.get(listing.companyId);
         return [
           {
             id: item.id,
@@ -484,9 +550,9 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
             companyId: listing.companyId,
             companyPlan: (company?.plan ?? "none") as "none" | "semestral" | "anual",
             companyHasActivePlan: company ? isPlanActive(company) : false,
-            kind: listing.kind as "aluguel" | "servico" | "venda",
-            unit: listing.unit,
-            unitPriceCents: listing.priceCents,
+            kind: listingKind(listing),
+            unit: listing.unit ?? "por evento",
+            unitPriceCents: listingPriceCents(listing),
             qty: item.qty,
             eventDate: item.eventDate,
             imageKey: listing.imageKey,
@@ -622,7 +688,7 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
 
         for (const item of items) {
           const listing = listingById.get(item.listingId);
-          if (!listing || listing.kind === "venda") continue;
+          if (!listing || listingKind(listing) === "venda") continue;
           const date = item.eventDate ?? args.eventDate ?? null;
           if (date) await assertDateAvailable(tx, listing.id, date);
         }
@@ -631,10 +697,13 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
           items.flatMap((item) => {
             const listing = listingById.get(item.listingId);
             if (!listing) return [];
-            const company = companyById.get(listing.companyId);
+            const company =
+              listing.companyId == null
+                ? undefined
+                : companyById.get(listing.companyId);
             return [
               {
-                amountCents: listing.priceCents * item.qty,
+                amountCents: listingPriceCents(listing) * item.qty,
                 hasActivePlan: company ? isPlanActive(company) : false,
               },
             ];
@@ -665,10 +734,10 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
             listingId: listing.id,
             title: listing.title,
             qty: item.qty,
-            unitPriceCents: listing.priceCents,
+            unitPriceCents: listingPriceCents(listing),
             eventDate: date,
           });
-          if (listing.kind !== "venda" && date) {
+          if (listingKind(listing) !== "venda" && date) {
             await tx.insert(schema.bookings).values({
               userId: user.id,
               listingId: listing.id,
@@ -676,6 +745,9 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
               startTime: args.startTime,
               guests: args.guests,
               status: "confirmado",
+              // Live `paid` is NOT NULL: checkout simulates a successful
+              // payment (orders are created with status 'pago').
+              paid: true,
             });
             bookingsCreated += 1;
           }
@@ -801,7 +873,10 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
         bookings: bookingRows.flatMap((b) => {
           const listing = listingById.get(b.listingId);
           if (!listing) return [];
-          const company = companyById.get(listing.companyId);
+          const company =
+            listing.companyId == null
+              ? undefined
+              : companyById.get(listing.companyId);
           return [
             {
               id: b.id,
@@ -885,7 +960,7 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
             companyId: c.companyId,
             companyName: companyById.get(c.companyId)?.name ?? "Empresa",
             listingTitle: listing?.title ?? null,
-            lastMessage: last?.text ?? null,
+            lastMessage: last?.content ?? null,
             lastAt: last ? iso(last.createdAt) : null,
           };
         }),
@@ -930,10 +1005,14 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
         .returning({ id: schema.conversations.id });
       const row = result[0];
       if (!row) throw new ApiError(500, "startConversation: insert falhou");
+      // Greeting sent on behalf of the company: sender_id is the company
+      // owner's profile id (app companies always have one). booking_id
+      // carries the user's booking for this listing when one exists.
       await ctx.db.insert(schema.messages).values({
         conversationId: row.id,
-        sender: "empresa",
-        text: `Olá! Aqui é da ${company.name}. Como posso ajudar com o seu evento?`,
+        senderId: company.ownerId ?? user.id,
+        content: `Olá! Aqui é da ${company.name}. Como posso ajudar com o seu evento?`,
+        bookingId: await bookingIdForChat(ctx.db, user.id, args.listingId ?? null),
       });
       return { conversationId: row.id };
     },
@@ -950,10 +1029,12 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
         .where(eq(schema.messages.conversationId, args.conversationId))
         .orderBy(asc(schema.messages.id));
       return {
+        // Live columns are sender_id/content; "eu" is the caller's own
+        // messages, "empresa" is anything sent by the company owner.
         messages: rows.map((m) => ({
           id: m.id,
-          sender: m.sender as "eu" | "empresa",
-          text: m.text,
+          sender: (m.senderId === user.id ? "eu" : "empresa") as "eu" | "empresa",
+          text: m.content,
           createdAt: iso(m.createdAt) as string,
         })),
       };
@@ -967,24 +1048,33 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
     }),
     handler: async (args, ctx): Promise<{ ok: true }> => {
       const user = requireAuth(ctx);
-      await getOwnedConversation(ctx.db, args.conversationId, user.id);
+      const conv = await getOwnedConversation(ctx.db, args.conversationId, user.id);
+      const bookingId = await bookingIdForChat(ctx.db, user.id, conv.listingId);
       await ctx.db.insert(schema.messages).values({
         conversationId: args.conversationId,
-        sender: "eu",
-        text: args.text,
+        senderId: user.id,
+        content: args.text,
+        bookingId,
       });
       const all = await ctx.db
         .select()
         .from(schema.messages)
         .where(eq(schema.messages.conversationId, args.conversationId));
-      const companyCount = all.filter((m) => m.sender === "empresa").length;
+      const companyCount = all.filter((m) => m.senderId !== user.id).length;
       const reply =
         COMPANY_REPLIES[(companyCount - 1 + COMPANY_REPLIES.length) % COMPANY_REPLIES.length] ??
         COMPANY_REPLIES[0]!;
+      const companyRows = await ctx.db
+        .select()
+        .from(schema.companies)
+        .where(eq(schema.companies.id, conv.companyId))
+        .limit(1);
       await ctx.db.insert(schema.messages).values({
         conversationId: args.conversationId,
-        sender: "empresa",
-        text: reply,
+        // Auto-reply on behalf of the company: sender is its owner.
+        senderId: companyRows[0]?.ownerId ?? user.id,
+        content: reply,
+        bookingId,
       });
       return { ok: true };
     },
@@ -1252,10 +1342,18 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
       // Public, as in the prototype (author name is free text). Existence
       // check added: the prototype inserted orphan reviews for bad ids.
       await getListingOr404(ctx.db, args.listingId);
+      // Live booking_id/user_id are nullable after the migration relaxes
+      // them: reviews are public, so the reviewer may be anonymous and
+      // may have no booking. Write the real values when available.
+      const bookingId = ctx.authUser
+        ? await bookingIdForChat(ctx.db, ctx.authUser.id, args.listingId)
+        : null;
       const result = await ctx.db
         .insert(schema.reviews)
         .values({
           listingId: args.listingId,
+          bookingId,
+          userId: ctx.authUser?.id ?? null,
           authorName: args.authorName,
           rating: args.rating,
           comment: args.comment,
@@ -1347,6 +1445,8 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
       const user = requireAuth(ctx);
       const listing = await getListingOr404(ctx.db, args.listingId);
       // Only the company owner may block/unblock its listing's dates.
+      // A listing with no company (pre-existing rows) has no owner.
+      if (listing.companyId == null) throw notFound("Anúncio não encontrado.");
       await getOwnedCompany(ctx.db, listing.companyId, user.id);
       if (args.blocked) {
         const existing = await ctx.db
@@ -1440,11 +1540,17 @@ async function getOrCreateOtpRow(db: Db, email: string): Promise<OtpRow> {
 /**
  * Create or update the app profile row for a Supabase Auth user.
  * Merge rule for the pre-existing `profiles` table: if a row already
- * exists with the same email but a different id (e.g. the supplier
- * profile created 2026-09-29 before Supabase Auth ids were used), it is
- * RE-KEYED to the Supabase Auth id — the row itself (and its cnpj /
- * stripe columns, which Drizzle never touches) is preserved, never
- * deleted. See SCHEMA_NOTES.md.
+ * exists with the same email but a different id, it is RE-KEYED to the
+ * Supabase Auth id — the row itself (and its cnpj / stripe columns,
+ * which Drizzle never touches) is preserved, never deleted. See
+ * SCHEMA_NOTES.md.
+ *
+ * LIMIT: the 2026-09-29 row has NO email (the live table has no email
+ * column until this migration adds it), so the by-email merge cannot
+ * find it — it stays untouched and a new row is created on first
+ * sign-in. That is safe; Geanluca still decides its fate.
+ * `role` is never overwritten here: a re-keyed supplier keeps
+ * 'fornecedor' (read as 'empresa' by mapRole).
  */
 async function upsertProfileFromAuth(
   db: Db,
@@ -1460,7 +1566,7 @@ async function upsertProfileFromAuth(
     const updated = await db
       .update(schema.profiles)
       .set({
-        name: input.name ?? byId.name,
+        fullName: input.name ?? byId.fullName,
         email: input.email,
         emailVerifiedAt: input.emailVerifiedAt ?? byId.emailVerifiedAt,
       })
@@ -1479,7 +1585,7 @@ async function upsertProfileFromAuth(
       .update(schema.profiles)
       .set({
         id: input.id,
-        name: input.name ?? byEmail.name,
+        fullName: input.name ?? byEmail.fullName,
         emailVerifiedAt: input.emailVerifiedAt ?? byEmail.emailVerifiedAt,
       })
       .where(eq(schema.profiles.id, byEmail.id))
@@ -1491,8 +1597,8 @@ async function upsertProfileFromAuth(
     .values({
       id: input.id,
       email: input.email,
-      name: input.name ?? input.email.split("@")[0] ?? "Usuário",
-      accountType: "cliente",
+      fullName: input.name ?? input.email.split("@")[0] ?? "Usuário",
+      role: "cliente",
       emailVerifiedAt: input.emailVerifiedAt ?? null,
     })
     .returning();

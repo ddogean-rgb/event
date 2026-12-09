@@ -1,35 +1,76 @@
 import { relations, sql } from "drizzle-orm";
 import {
   bigint,
+  boolean,
+  date,
+  doublePrecision,
   index,
   integer,
+  numeric,
   pgTable,
   serial,
   text,
+  timestamp,
   uniqueIndex,
+  uuid,
 } from "drizzle-orm/pg-core";
 
 /**
  * Postgres port of the prototype schema, adapted to COEXIST with the
- * pre-existing tables in the live Supabase project (see SCHEMA_NOTES.md).
- * Money is integer cents. All timestamps are bigint milliseconds since
- * epoch (JS Date.getTime()).
+ * pre-existing tables in the live Supabase project — and, since 2026-12-08,
+ * adapted to their VERIFIED real columns (see SCHEMA_NOTES.md).
+ * Money is integer cents. New tables use bigint-millisecond timestamps
+ * (JS Date.getTime()); the 5 reused tables use timestamptz `created_at`.
  *
  * Changes vs the prototype (deliberate):
  * - App users live in the pre-existing `profiles` table; `profiles.id` is
- *   TEXT = Supabase Auth user id (uuid string). `password_hash`/`salt`
- *   and the prototype's own verification-code columns are GONE — passwords
- *   and OTP email live in Supabase Auth now.
+ *   UUID = Supabase Auth user id. `password_hash`/`salt` and the
+ *   prototype's own verification-code columns are GONE — passwords and
+ *   OTP email live in Supabase Auth now.
  * - `sessions` is kept (unused) — Supabase JWTs replace DB sessions.
  * - Ownership columns added (nullable so pre-existing rows stay valid):
  *   companies.owner_id, cart_items.user_id, favorites.user_id,
  *   orders.user_id, bookings.user_id, conversations.user_id,
  *   subscriptions.user_id.
  * - `email_otp_attempts` is new (verification rate-limit enforcement).
- * - NO foreign-key constraints are emitted by the migration (the live
- *   tables' id types are unverified); Drizzle `references()` below only
- *   documents intent and drives relations. Indexes are added with
- *   IF NOT EXISTS. See SCHEMA_NOTES.md.
+ * - NO foreign-key constraints are emitted by the migration (the
+ *   pre-existing tables' constraints are whatever Supabase created);
+ *   Drizzle `references()` below only documents intent and drives
+ *   relations. Indexes are added with IF NOT EXISTS. See SCHEMA_NOTES.md.
+ *
+ * Verified live schema (2026-12-08, Supabase SQL editor) vs assumptions:
+ * - profiles: id uuid, role text NOT NULL (NOT account_type), full_name
+ *   text (NOT name), NO email / phone / account_type / email_verified_at
+ *   columns. email, phone, email_verified_at are added by the migration
+ *   as nullable; role is the app's account type ('cliente' | 'empresa',
+ *   with the pre-existing value 'fornecedor' read as 'empresa').
+ * - listings: id bigint, created_at timestamptz, title, location text,
+ *   category, price text, price_amount numeric, rating double,
+ *   reviews bigint, image text, description, owner_id uuid,
+ *   latitude/longitude double. NO company_id / kind / price_cents / unit /
+ *   city / neighborhood / lat_x1e6 / lng_x1e6 / image_key / gallery /
+ *   occasions / featured / cancellation_policy — those are added by the
+ *   migration as nullable and are the app's source of truth.
+ * - bookings: id bigint, user_id uuid NOT NULL, listing_id bigint NOT
+ *   NULL, status text NOT NULL, created_at timestamptz NOT NULL,
+ *   event_date date, paid boolean NOT NULL, stripe_session_id text.
+ *   NO start_time / guests — added by the migration as nullable.
+ *   `paid` is always set to true by checkout (orders are simulated paid).
+ * - messages: id bigint, booking_id bigint NOT NULL, sender_id uuid NOT
+ *   NULL, content text NOT NULL, created_at timestamptz NOT NULL.
+ *   NO conversation_id / sender / text. The app chat is per-conversation,
+ *   so conversation_id is added by the migration (nullable) and
+ *   booking_id is relaxed to nullable (see migration comment) — a
+ *   conversation exists before any booking, so no real booking_id can be
+ *   supplied. The app writes the real booking id whenever the user
+ *   already has one for the conversation's listing.
+ * - reviews: id bigint, booking_id bigint NOT NULL, listing_id bigint
+ *   NOT NULL, user_id uuid NOT NULL, rating integer NOT NULL,
+ *   comment text, created_at timestamptz NOT NULL. NO author_name —
+ *   added by the migration as nullable. Reviews are public (the reviewer
+ *   may be anonymous and may have no booking), so booking_id and user_id
+ *   are relaxed to nullable (see migration comment); the app writes the
+ *   real values whenever the reviewer is authenticated / has a booking.
  */
 
 const createdAt = () =>
@@ -37,33 +78,43 @@ const createdAt = () =>
     .notNull()
     .$defaultFn(() => Date.now());
 
+/** timestamptz `created_at` of the 5 reused tables (verified live type). */
+const createdAtTz = () =>
+  timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .$defaultFn(() => new Date());
+
 /**
  * App users live in the PRE-EXISTING `profiles` table (created 2026-09-29
- * by an earlier attempt — 1 supplier row). Its `id` IS the Supabase Auth
- * user id (uuid string), which is the link the Auth contract requires.
+ * by an earlier attempt — 1 supplier row, full_name "Geanluca", role
+ * "fornecedor"). Its `id` IS the Supabase Auth user id (uuid), which is
+ * the link the Auth contract requires.
  * Pre-existing columns NOT declared here (cnpj, stripe_account_id,
- * stripe_onboarded, …) are left untouched by Drizzle — inserts/updates
- * never write them. See server/src/SCHEMA_NOTES.md for the mapping and
- * the reconciliation checklist (column names/types are UNVERIFIED —
- * the live DB could not be inspected from here).
+ * stripe_onboarded) are left untouched by Drizzle — inserts/updates
+ * never write them. See server/src/SCHEMA_NOTES.md.
  *
  * The prototype's own verification columns (verification_code_hash, …)
  * are gone: Supabase Auth sends the real 6-digit OTP email; the code is
  * never stored here. OTP rate-limit state lives in email_otp_attempts.
  * `password_hash`/`salt` are gone too — passwords live in Supabase Auth.
+ *
+ * NOTE: the live table has NO `email` column. The migration adds it
+ * (nullable). The 2026-09-29 row therefore has email NULL, so the
+ * merge-by-email rule in upsertProfileFromAuth cannot find it — it stays
+ * untouched until Geanluca decides what to do with it.
  */
 export const profiles = pgTable(
   "profiles",
   {
-    id: text("id").primaryKey(),
-    email: text("email").notNull(),
-    name: text("name").notNull(),
+    id: uuid("id").primaryKey(),
+    email: text("email"),
+    fullName: text("full_name"),
     phone: text("phone"),
-    accountType: text("account_type", { enum: ["cliente", "empresa"] })
+    role: text("role", { enum: ["cliente", "empresa", "fornecedor"] })
       .notNull()
       .default("cliente"),
     emailVerifiedAt: bigint("email_verified_at", { mode: "number" }),
-    createdAt: createdAt(),
+    createdAt: createdAtTz(),
   },
   (t) => [uniqueIndex("profiles_email_unique").on(t.email)],
 );
@@ -71,7 +122,7 @@ export const profiles = pgTable(
 export const sessions = pgTable("sessions", {
   id: serial("id").primaryKey(),
   token: text("token").notNull(),
-  userId: text("user_id")
+  userId: uuid("user_id")
     .notNull()
     .references(() => profiles.id),
   createdAt: createdAt(),
@@ -94,7 +145,7 @@ export const companies = pgTable(
       .notNull()
       .default("none"),
     planExpiresAt: bigint("plan_expires_at", { mode: "number" }),
-    ownerId: text("owner_id").references(() => profiles.id),
+    ownerId: uuid("owner_id").references(() => profiles.id),
     createdAt: createdAt(),
   },
   (t) => [index("companies_owner_id_idx").on(t.ownerId)],
@@ -107,7 +158,7 @@ export const subscriptions = pgTable(
     companyId: integer("company_id")
       .notNull()
       .references(() => companies.id),
-    userId: text("user_id").references(() => profiles.id),
+    userId: uuid("user_id").references(() => profiles.id),
     plan: text("plan", { enum: ["semestral", "anual"] }).notNull(),
     priceCents: integer("price_cents").notNull(),
     paymentMethod: text("payment_method", { enum: ["pix", "cartao"] }).notNull(),
@@ -122,29 +173,56 @@ export const subscriptions = pgTable(
   ],
 );
 
+/**
+ * Listings live in the PRE-EXISTING `listings` table (3 demo-like rows
+ * from 2026-09-10, ids 1–3, owner_id NULL). Columns the live table
+ * already has: id bigint, title, location, category, price text,
+ * price_amount numeric, rating double, reviews bigint, image text,
+ * description, owner_id uuid, latitude/longitude double, created_at
+ * timestamptz. Columns added by the migration (nullable): company_id,
+ * kind, price_cents, unit, city, neighborhood, image_key, gallery,
+ * cancellation_policy, occasions, featured.
+ *
+ * The 3 old rows have company_id NULL and are skipped by getCatalog
+ * (see actions.ts) — they stay invisible until linked to a company.
+ * When a listing is linked later, the app falls back to the live
+ * columns: price_amount → price_cents, location → city, rating/reviews
+ * → displayed rating/count. `image` (Unsplash URL) is NOT surfaced —
+ * the client resolves image_key through its own IMAGES map.
+ */
 export const listings = pgTable(
   "listings",
   {
-    id: serial("id").primaryKey(),
-    companyId: integer("company_id")
-      .notNull()
-      .references(() => companies.id),
+    id: bigint("id", { mode: "number" })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    companyId: integer("company_id").references(() => companies.id),
     title: text("title").notNull(),
     category: text("category").notNull(),
     kind: text("kind", { enum: ["aluguel", "servico", "venda"] }).notNull(),
     priceCents: integer("price_cents").notNull(),
     unit: text("unit").notNull(),
+    /** Live column: price in reais as numeric (e.g. 4500). Fallback for priceCents on old rows. */
+    priceAmount: numeric("price_amount"),
+    /** Live column: free-text location, e.g. "São Paulo, SP". Fallback for city on old rows. */
+    location: text("location"),
     city: text("city").notNull(),
     neighborhood: text("neighborhood"),
-    lat: integer("lat_x1e6"),
-    lng: integer("lng_x1e6"),
+    /** Live columns: coordinates in DEGREES (not micro-degrees). */
+    latitude: doublePrecision("latitude"),
+    longitude: doublePrecision("longitude"),
     imageKey: text("image_key"),
     gallery: text("gallery").notNull().default(""),
     cancellationPolicy: text("cancellation_policy").notNull().default(""),
     description: text("description").notNull(),
     occasions: text("occasions").notNull().default(""),
     featured: integer("featured").notNull().default(0),
-    createdAt: createdAt(),
+    /** Live column: stored average rating (old rows). Fallback when no app reviews exist. */
+    rating: doublePrecision("rating"),
+    /** Live column: stored review count (old rows). Fallback when no app reviews exist. */
+    reviewsCount: bigint("reviews", { mode: "number" }),
+    ownerId: uuid("owner_id").references(() => profiles.id),
+    createdAt: createdAtTz(),
   },
   (t) => [
     index("listings_company_id_idx").on(t.companyId),
@@ -156,8 +234,8 @@ export const cartItems = pgTable(
   "cart_items",
   {
     id: serial("id").primaryKey(),
-    userId: text("user_id").references(() => profiles.id),
-    listingId: integer("listing_id")
+    userId: uuid("user_id").references(() => profiles.id),
+    listingId: bigint("listing_id", { mode: "number" })
       .notNull()
       .references(() => listings.id),
     qty: integer("qty").notNull().default(1),
@@ -167,21 +245,35 @@ export const cartItems = pgTable(
   (t) => [index("cart_items_user_id_idx").on(t.userId)],
 );
 
+/**
+ * Bookings live in the PRE-EXISTING `bookings` table (0 rows). Live
+ * columns: id bigint, user_id uuid NOT NULL, listing_id bigint NOT
+ * NULL, status text NOT NULL, created_at timestamptz NOT NULL,
+ * event_date date, paid boolean NOT NULL, stripe_session_id text
+ * (stripe_session_id is never written by this backend).
+ * start_time / guests are added by the migration (nullable).
+ * `paid` is set to true by checkout — orders are simulated as paid.
+ */
 export const bookings = pgTable(
   "bookings",
   {
-    id: serial("id").primaryKey(),
-    userId: text("user_id").references(() => profiles.id),
-    listingId: integer("listing_id")
+    id: bigint("id", { mode: "number" })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => profiles.id),
+    listingId: bigint("listing_id", { mode: "number" })
       .notNull()
       .references(() => listings.id),
-    eventDate: text("event_date").notNull(),
+    eventDate: date("event_date").notNull(),
     startTime: text("start_time").notNull(),
     guests: integer("guests").notNull(),
     status: text("status", { enum: ["confirmado", "cancelado"] })
       .notNull()
       .default("confirmado"),
-    createdAt: createdAt(),
+    paid: boolean("paid").notNull().default(false),
+    createdAt: createdAtTz(),
   },
   (t) => [
     index("bookings_listing_id_idx").on(t.listingId),
@@ -199,7 +291,7 @@ export const orders = pgTable(
   "orders",
   {
     id: serial("id").primaryKey(),
-    userId: text("user_id").references(() => profiles.id),
+    userId: uuid("user_id").references(() => profiles.id),
     subtotalCents: integer("subtotal_cents").notNull(),
     feeCents: integer("fee_cents").notNull(),
     totalCents: integer("total_cents").notNull(),
@@ -217,7 +309,7 @@ export const orderItems = pgTable(
     orderId: integer("order_id")
       .notNull()
       .references(() => orders.id),
-    listingId: integer("listing_id")
+    listingId: bigint("listing_id", { mode: "number" })
       .notNull()
       .references(() => listings.id),
     title: text("title").notNull(),
@@ -232,41 +324,79 @@ export const conversations = pgTable(
   "conversations",
   {
     id: serial("id").primaryKey(),
-    userId: text("user_id").references(() => profiles.id),
+    userId: uuid("user_id").references(() => profiles.id),
     companyId: integer("company_id")
       .notNull()
       .references(() => companies.id),
-    listingId: integer("listing_id").references(() => listings.id),
+    listingId: bigint("listing_id", { mode: "number" }).references(
+      () => listings.id,
+    ),
     createdAt: createdAt(),
   },
   (t) => [index("conversations_user_id_idx").on(t.userId)],
 );
 
+/**
+ * Messages live in the PRE-EXISTING `messages` table (0 rows). Live
+ * columns: id bigint, booking_id bigint NOT NULL, sender_id uuid NOT
+ * NULL, content text NOT NULL, created_at timestamptz NOT NULL.
+ * conversation_id is added by the migration (nullable) — the app chat
+ * is per-conversation. booking_id is relaxed to nullable by the
+ * migration (see its comment): a conversation exists before any
+ * booking, so no real booking_id can be supplied; the app writes the
+ * real booking id whenever the user already has one for the
+ * conversation's listing. sender_id is the author's profile id
+ * (the user for "eu", the company owner for "empresa" replies).
+ */
 export const messages = pgTable(
   "messages",
   {
-    id: serial("id").primaryKey(),
+    id: bigint("id", { mode: "number" })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
     conversationId: integer("conversation_id")
       .notNull()
       .references(() => conversations.id),
-    sender: text("sender", { enum: ["eu", "empresa"] }).notNull(),
-    text: text("text").notNull(),
-    createdAt: createdAt(),
+    bookingId: bigint("booking_id", { mode: "number" }).references(
+      () => bookings.id,
+    ),
+    senderId: uuid("sender_id")
+      .notNull()
+      .references(() => profiles.id),
+    content: text("content").notNull(),
+    createdAt: createdAtTz(),
   },
   (t) => [index("messages_conversation_id_idx").on(t.conversationId)],
 );
 
+/**
+ * Reviews live in the PRE-EXISTING `reviews` table (0 rows). Live
+ * columns: id bigint, booking_id bigint NOT NULL, listing_id bigint
+ * NOT NULL, user_id uuid NOT NULL, rating integer NOT NULL,
+ * comment text, created_at timestamptz NOT NULL. author_name is added
+ * by the migration (nullable). Reviews are public — the reviewer may
+ * be anonymous and may have no booking — so booking_id and user_id
+ * are relaxed to nullable by the migration (see its comment); the app
+ * writes the real values whenever the reviewer is authenticated and/or
+ * has a booking for the listing.
+ */
 export const reviews = pgTable(
   "reviews",
   {
-    id: serial("id").primaryKey(),
-    listingId: integer("listing_id")
+    id: bigint("id", { mode: "number" })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    bookingId: bigint("booking_id", { mode: "number" }).references(
+      () => bookings.id,
+    ),
+    listingId: bigint("listing_id", { mode: "number" })
       .notNull()
       .references(() => listings.id),
+    userId: uuid("user_id").references(() => profiles.id),
     authorName: text("author_name").notNull(),
     rating: integer("rating").notNull(),
     comment: text("comment").notNull(),
-    createdAt: createdAt(),
+    createdAt: createdAtTz(),
   },
   (t) => [index("reviews_listing_id_idx").on(t.listingId)],
 );
@@ -275,8 +405,8 @@ export const favorites = pgTable(
   "favorites",
   {
     id: serial("id").primaryKey(),
-    userId: text("user_id").references(() => profiles.id),
-    listingId: integer("listing_id")
+    userId: uuid("user_id").references(() => profiles.id),
+    listingId: bigint("listing_id", { mode: "number" })
       .notNull()
       .references(() => listings.id),
     createdAt: createdAt(),
@@ -291,7 +421,7 @@ export const blockedDates = pgTable(
   "blocked_dates",
   {
     id: serial("id").primaryKey(),
-    listingId: integer("listing_id")
+    listingId: bigint("listing_id", { mode: "number" })
       .notNull()
       .references(() => listings.id),
     date: text("date").notNull(),
@@ -323,6 +453,8 @@ export const profilesRelations = relations(profiles, ({ many }) => ({
   bookings: many(bookings),
   conversations: many(conversations),
   subscriptions: many(subscriptions),
+  sentMessages: many(messages),
+  reviews: many(reviews),
 }));
 
 export const companiesRelations = relations(companies, ({ one, many }) => ({
@@ -336,6 +468,7 @@ export const listingsRelations = relations(listings, ({ one, many }) => ({
     fields: [listings.companyId],
     references: [companies.id],
   }),
+  owner: one(profiles, { fields: [listings.ownerId], references: [profiles.id] }),
   reviews: many(reviews),
   cartItems: many(cartItems),
   bookings: many(bookings),
@@ -376,6 +509,14 @@ export const messagesRelations = relations(messages, ({ one }) => ({
     fields: [messages.conversationId],
     references: [conversations.id],
   }),
+  booking: one(bookings, {
+    fields: [messages.bookingId],
+    references: [bookings.id],
+  }),
+  sender: one(profiles, {
+    fields: [messages.senderId],
+    references: [profiles.id],
+  }),
 }));
 
 export const cartItemsRelations = relations(cartItems, ({ one }) => ({
@@ -407,6 +548,11 @@ export const reviewsRelations = relations(reviews, ({ one }) => ({
     fields: [reviews.listingId],
     references: [listings.id],
   }),
+  booking: one(bookings, {
+    fields: [reviews.bookingId],
+    references: [bookings.id],
+  }),
+  user: one(profiles, { fields: [reviews.userId], references: [profiles.id] }),
 }));
 
 export const subscriptionsRelations = relations(subscriptions, ({ one }) => ({

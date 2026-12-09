@@ -24,7 +24,7 @@ Postgres Free + Supabase Auth (e-mail). Nenhum serviço pago.
 └─────────────────────────────┘      JSON do resultado, ou {error}
 ┌─────────────────────────────┐
 │ server/  Bun + Hono         │ ──▶ Postgres (Supabase) via DATABASE_URL
-│ + Drizzle ORM (pg)          │ ──▶ Supabase Auth (JWT + OTP por e-mail)
+│ + Drizzle ORM (pg)          │ ──▶ Supabase Auth (JWT + link de confirmação por e-mail)
 └─────────────────────────────┘
 ```
 
@@ -182,21 +182,27 @@ Empresas reais se cadastram e montam o portfólio dentro do app.
 
 - Cadastro/login por Supabase Auth (JWT com expiração; sessões do
   protótipo, que nunca expiravam, foram eliminadas).
-- Verificação por **OTP de 6 dígitos enviado por e-mail real**:
-  cadastro chama `supabase.auth.signUp` (o Supabase envia o código);
-  verificação chama `verifyOtp({type:'signup'})`; reenvio com cooldown
-  de 60 s e limite de 5 tentativas falhas por e-mail/hora (tabela
-  `email_otp_attempts`, 429 quando excede). **Nenhum código é exibido na
-  tela** — o código de demonstração do protótipo (`demoVerificationCode`)
-  foi eliminado do cliente e do servidor.
+- Verificação por **link de confirmação enviado por e-mail real** (o
+  template padrão do Supabase — não existe código de 6 dígitos; o
+  template não envia código sem SMTP próprio, e SMTP próprio não será
+  configurado): cadastro chama `supabase.auth.signUp` (o Supabase envia
+  o e-mail com o link); ao tocar no link, o usuário volta ao app e a
+  sessão é lida da URL (hash implícito, código PKCE ou token_hash —
+  ver `client/src/lib/auth.tsx`); reenvio do link com cooldown de 60 s
+  (tabela `email_otp_attempts`, 429 quando excede). **Nenhum código é
+  exibido na tela** — o código de demonstração do protótipo
+  (`demoVerificationCode`) foi eliminado do cliente e do servidor.
 - **Já configurado no projeto** (verificado em 2026-12-08): provedor de
   e-mail habilitado, "Allow new users to sign up" ON, "Confirm email" ON.
   Sem SMTP próprio — usa o remetente e os templates padrão do Supabase,
   aceitável para o lançamento. **Não configurar SMTP próprio.**
 - Itens para o dono **conferir no dashboard** (não são mudanças de
-  código): o template de confirmação deve enviar o código de 6 dígitos
-  via `{{ .Token }}` (não o link `{{ .ConfirmationURL }}`); expiração
-  do OTP em 900 s (15 min).
+  código): Authentication > URL Configuration — Site URL
+  `https://event-hpqn.onrender.com` e Redirect URLs
+  `https://event-hpqn.onrender.com/**` (a Site URL antiga era
+  http://localhost:3000 e quebrava o link no celular); o template
+  "Confirm signup" é o padrão do Supabase e envia só o link
+  (`{{ .ConfirmationURL }}`), sem código.
 
 ## Correções de segurança vs. o protótipo (obrigatórias pré-lançamento)
 
@@ -220,9 +226,10 @@ Empresas reais se cadastram e montam o portfólio dentro do app.
 
 Ver o passo a passo em `DEPLOY_NOTES.md`. Resumo:
 
-1. Confirmar no dashboard do Supabase: template `{{ .Token }}` e OTP
-   900 s (itens acima); rodar o checklist de `server/src/SCHEMA_NOTES.md`
-   e fazer backup.
+1. Confirmar no dashboard do Supabase: Site URL
+   `https://event-hpqn.onrender.com` e Redirect URLs
+   `https://event-hpqn.onrender.com/**` (itens acima); rodar o checklist
+   de `server/src/SCHEMA_NOTES.md` e fazer backup.
 2. Rodar a migração contra o projeto (`bun run db:migrate` com
    `DATABASE_URL` do projeto).
 3. No Render: criar o serviço a partir do Blueprint (`render.yaml`) e
@@ -261,8 +268,8 @@ Executado e aprovado aqui:
 - Nada que dependa de Postgres foi testado: não há Postgres local
   nesta máquina (sem `psql`, sem Docker). Migração, seed e todas as
   ações com banco nunca rodaram contra um banco real.
-- O fluxo OTP de ponta a ponta (cadastro → e-mail → código → conta
-  verificada) não foi testado ao vivo.
+- O fluxo de confirmação por link de ponta a ponta (cadastro → e-mail →
+  link → conta verificada) não foi testado ao vivo.
 - Teste de integração cliente ↔ API ao vivo também não foi feito
   (o cliente foi verificado só em build/tipo).
 

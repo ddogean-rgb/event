@@ -4,11 +4,20 @@
 // app code, no never-expiring session tokens, no token in localStorage, and
 // no demo 6-digit code. Supabase Auth owns credentials and sessions; this
 // module only mirrors the Supabase session into React state and talks to the
-// backend actions (registerUser / login / verifyEmail /
-// resendVerificationCode / logout) through the action client from ../api.
+// backend actions (registerUser / login / resendVerificationEmail / logout)
+// through the action client from ../api.
 //
-// An OTP code is NEVER displayed, stored, or logged here — it is passed
-// straight to the backend verifyEmail action and nowhere else.
+// Email confirmation is LINK-based (the Supabase default "Confirm signup"
+// template sends only a confirmation link — no 6-digit code exists). After
+// sign-up the user taps the link in the email and returns to the live app;
+// this module picks the session up from the URL in all three shapes the
+// link can arrive in:
+//   - implicit hash  (#access_token=...) — handled automatically by
+//     detectSessionInUrl in the Supabase client;
+//   - PKCE code      (?code=...)         — exchangeCodeForSession here;
+//   - token hash     (?token_hash=...)   — verifyOtp({ token_hash }) here.
+// The "Já confirmei" button (refreshVerification) re-reads the session for
+// users who confirmed in another tab or device.
 
 import {
   createContext,
@@ -43,6 +52,9 @@ export interface AuthContextValue {
   user: AuthUser | null;
   session: AuthSession | null;
   loading: boolean;
+  /** Set when the user returned via a confirmation link that failed
+   *  (expired or already used). Shown on the verification screen. */
+  confirmationError: string | null;
   signUp(
     email: string,
     password: string,
@@ -50,8 +62,13 @@ export interface AuthContextValue {
   ): Promise<{ needsVerification: boolean }>;
   signIn(email: string, password: string): Promise<void>;
   signOut(): Promise<void>;
-  verifyOtp(email: string, code: string): Promise<void>;
-  resendOtp(email: string): Promise<{ retryAfterSeconds: number }>;
+  /** Re-reads the Supabase session (e.g. after the user tapped the
+   *  confirmation link in another tab/device). Returns true when the
+   *  email is now verified. */
+  refreshVerification(): Promise<boolean>;
+  /** Resends the confirmation LINK email (60 s cooldown, shared with
+   *  the backend). */
+  resendConfirmationEmail(email: string): Promise<{ retryAfterSeconds: number }>;
 }
 
 // Shapes returned by the backend actions. The session may use either
@@ -68,12 +85,7 @@ interface LoginResult {
   session?: BackendSession | null;
 }
 
-interface VerifyEmailResult {
-  user?: unknown;
-  session?: BackendSession | null;
-}
-
-interface ResendCodeResult {
+interface ResendEmailResult {
   retryAfterSeconds?: number;
 }
 
@@ -104,6 +116,60 @@ function sessionTokens(
   return { accessToken, refreshToken };
 }
 
+/**
+ * Handle a Supabase email-confirmation link the user just followed back
+ * into the app. The link can arrive in three shapes; the implicit hash
+ * (#access_token=...) is already handled automatically by
+ * detectSessionInUrl in the Supabase client, so only the other two are
+ * handled here:
+ *   - PKCE code (?code=...) — exchange it for a session;
+ *   - token hash (?token_hash=...&type=signup) — verify it directly.
+ * On success the session is stored by the client (onAuthStateChange
+ * fires). On failure returns a Portuguese message for the verification
+ * screen. Always strips the auth params from the URL afterwards so a
+ * token/code is never left sitting in the address bar or shared by copy.
+ * Returns null when the URL carries no confirmation link at all.
+ */
+async function handleConfirmationLinkInUrl(): Promise<string | null> {
+  const url = new URL(window.location.href);
+  const params = url.searchParams;
+  const code = params.get("code");
+  const tokenHash = params.get("token_hash");
+  const type = params.get("type");
+  const linkError = params.get("error_description") ?? params.get("error");
+  let failure: string | null = null;
+  try {
+    if (code) {
+      const { error } = await supabase.auth.exchangeCodeForSession(code);
+      if (error) failure = error.message;
+    } else if (tokenHash) {
+      const { error } = await supabase.auth.verifyOtp({
+        token_hash: tokenHash,
+        type: (type as "signup" | "email") ?? "signup",
+      });
+      if (error) failure = error.message;
+    } else if (linkError) {
+      failure = linkError;
+    } else {
+      // No link params: the implicit hash (if any) was already handled
+      // by detectSessionInUrl; nothing to do here.
+      return null;
+    }
+  } catch (err) {
+    failure = err instanceof Error ? err.message : "Link inválido.";
+  } finally {
+    // Strip the auth params from the URL in all cases.
+    if (code || tokenHash || linkError || url.hash.includes("access_token")) {
+      window.history.replaceState(null, "", url.pathname);
+    }
+  }
+  if (!failure) return null;
+  if (/expired/i.test(failure)) {
+    return "O link de confirmação expirou ou já foi usado. Peça um novo e-mail de confirmação abaixo.";
+  }
+  return "Não foi possível confirmar pelo link. Peça um novo e-mail de confirmação abaixo.";
+}
+
 // ---------------------------------------------------------------------------
 // Context
 // ---------------------------------------------------------------------------
@@ -113,23 +179,33 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
-  // Timestamp (ms) of the last OTP email sent (sign-up or resend), used for
-  // the 60-second client-side resend cooldown.
-  const lastOtpSentAtRef = useRef<number | null>(null);
+  // Set when the user arrived via a confirmation link that failed
+  // (expired or already used). Cleared on the next attempt.
+  const [confirmationError, setConfirmationError] = useState<string | null>(
+    null,
+  );
+  // Timestamp (ms) of the last confirmation-link email sent (sign-up or
+  // resend), used for the 60-second client-side resend cooldown.
+  const lastEmailSentAtRef = useRef<number | null>(null);
 
   useEffect(() => {
     let mounted = true;
-    supabase.auth
-      .getSession()
-      .then(({ data }) => {
-        if (!mounted) return;
-        setSession(data.session);
-        setLoading(false);
-      })
-      .catch(() => {
-        if (!mounted) return;
-        setLoading(false);
-      });
+    const init = async () => {
+      // The user may have just returned via the confirmation link in the
+      // email. Handle the shapes the link can arrive in BEFORE reading
+      // the session; the implicit hash (#access_token=...) is already
+      // picked up automatically by detectSessionInUrl.
+      const linkFailure = await handleConfirmationLinkInUrl().catch(
+        () => null,
+      );
+      if (!mounted) return;
+      if (linkFailure) setConfirmationError(linkFailure);
+      const { data } = await supabase.auth.getSession();
+      if (!mounted) return;
+      setSession(data.session);
+      setLoading(false);
+    };
+    void init();
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, nextSession) => {
@@ -139,6 +215,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       mounted = false;
       subscription.unsubscribe();
     };
+    // Runs once on mount: the confirmation link is a one-time arrival.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const signUp = useCallback(
@@ -147,7 +225,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       password: string,
       name: string,
     ): Promise<{ needsVerification: boolean }> => {
-      // Supabase creates the Auth user and sends the real 6-digit OTP email.
+      // Supabase creates the Auth user and sends the confirmation LINK
+      // email (default template — no code exists). The link points at
+      // the project's Site URL (the live app) and brings the user back
+      // here, where the session is picked up from the URL.
       const { data, error } = await supabase.auth.signUp({
         email,
         password,
@@ -157,8 +238,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!data.user) {
         throw new Error("Não foi possível criar a conta. Tente novamente.");
       }
-      // An OTP email was just sent, so the resend cooldown starts now.
-      lastOtpSentAtRef.current = Date.now();
+      // A confirmation-link email was just sent, so the resend cooldown
+      // starts now.
+      lastEmailSentAtRef.current = Date.now();
       // Sync the app user row in the backend. Best-effort: the Supabase Auth
       // account already exists, so failing sign-up here would leave the user
       // unable to retry (Supabase would reject a duplicate sign-up). The
@@ -237,37 +319,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const verifyOtp = useCallback(
-    async (email: string, code: string): Promise<void> => {
-      // The code goes to the backend only. It is never displayed, stored,
-      // or logged. The backend verifies it server-side (5-attempt cap) and
-      // may return a fresh session.
-      const result = await callAction<VerifyEmailResult>("verifyEmail", {
-        email,
-        code,
-      });
-      const tokens = sessionTokens(result?.session);
-      if (tokens) {
-        const { error } = await supabase.auth.setSession({
-          access_token: tokens.accessToken,
-          refresh_token: tokens.refreshToken,
-        });
-        if (error) throw error;
-        return;
-      }
-      // No session was returned (e.g. the user was already signed in, or
-      // verified from another device): refresh the current session so
-      // email_confirmed_at is up to date in the client state.
-      await supabase.auth.refreshSession().catch(() => undefined);
-      const { data } = await supabase.auth.getSession();
-      setSession(data.session);
-    },
-    [],
-  );
+  // "Já confirmei": re-reads the Supabase session. The user may have
+  // tapped the confirmation link in another tab or on another device;
+  // Supabase syncs the session across tabs of the same browser, and a
+  // refresh also picks up a session confirmed elsewhere. Returns true
+  // when the email is now verified.
+  const refreshVerification = useCallback(async (): Promise<boolean> => {
+    setConfirmationError(null);
+    await supabase.auth.refreshSession().catch(() => undefined);
+    const { data } = await supabase.auth.getSession();
+    setSession(data.session);
+    return data.session?.user?.email_confirmed_at != null;
+  }, []);
 
-  const resendOtp = useCallback(
+  const resendConfirmationEmail = useCallback(
     async (email: string): Promise<{ retryAfterSeconds: number }> => {
-      const lastSentAt = lastOtpSentAtRef.current;
+      const lastSentAt = lastEmailSentAtRef.current;
       if (lastSentAt != null) {
         const elapsedMs = Date.now() - lastSentAt;
         if (elapsedMs < RESEND_COOLDOWN_MS) {
@@ -280,11 +347,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       // Throws with the backend's message when the backend enforces its own
       // 60 s cooldown (HTTP 429) — the message is surfaced as-is.
-      const result = await callAction<ResendCodeResult>(
-        "resendVerificationCode",
+      const result = await callAction<ResendEmailResult>(
+        "resendVerificationEmail",
         { email },
       );
-      lastOtpSentAtRef.current = Date.now();
+      lastEmailSentAtRef.current = Date.now();
       const retryAfter = result?.retryAfterSeconds;
       return {
         retryAfterSeconds:
@@ -310,21 +377,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       session: authSession,
       loading,
+      confirmationError,
       signUp,
       signIn,
       signOut,
-      verifyOtp,
-      resendOtp,
+      refreshVerification,
+      resendConfirmationEmail,
     }),
     [
       user,
       authSession,
       loading,
+      confirmationError,
       signUp,
       signIn,
       signOut,
-      verifyOtp,
-      resendOtp,
+      refreshVerification,
+      resendConfirmationEmail,
     ],
   );
 

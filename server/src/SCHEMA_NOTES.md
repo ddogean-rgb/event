@@ -132,7 +132,7 @@ must be applied for the app to work end to end.
 | `blocked_dates` | Dates a company blocks on a listing. Unique (`listing_id`, `date`). `listing_id` bigint. |
 | `conversations` | Per-user chats with companies. `user_id` (uuid) + `company_id` + `listing_id` (bigint). |
 | `sessions` | Kept only for compatibility with the prototype's table list; **unused** at runtime (Supabase JWTs replace DB sessions). `user_id` uuid. |
-| `email_otp_attempts` | OTP rate-limit state: `email`, `attempts`, `last_sent_at`, `window_started_at` (all bigint ms). Drives the 5-attempts/hour cap on `verifyEmail` and the 60 s cooldown on `resendVerificationCode`. |
+| `email_otp_attempts` | Resend-cooldown state: `email`, `last_sent_at` (bigint ms). Drives the 60 s cooldown on `resendVerificationEmail`. Legacy `attempts` / `window_started_at` columns are kept for compatibility but no longer used (link flow — no code to count attempts for). |
 
 All `user_id` / `owner_id` columns are uuid (matching `profiles.id`);
 all `listing_id` columns are bigint (matching `listings.id`).

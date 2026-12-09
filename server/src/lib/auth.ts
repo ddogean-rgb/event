@@ -23,10 +23,14 @@
  * Tokens are NEVER logged here.
  *
  * ---------------------------------------------------------------------------
- * SUPABASE DASHBOARD SETTINGS — ALREADY CONFIGURED AND VERIFIED (checked
- * 2026-12-08 on the live project "ddogean@gmail.com's Project", org
- * "event-app", us-west-2, Free Plan). No dashboard changes are needed from
- * this task, and none were made.
+ * SUPABASE DASHBOARD SETTINGS — LINK-BASED CONFIRMATION (verified
+ * 2026-12-09 on the live project "ddogean@gmail.com's Project", org
+ * "event-app", us-west-2, Free Plan). The "Confirm signup" template is
+ * the Supabase DEFAULT: it sends ONLY a confirmation link/button
+ * ("Confirm your email address") — NO 6-digit code exists, and the
+ * template cannot be edited without custom SMTP (the Source tab is
+ * disabled). Do NOT configure custom SMTP and do NOT try to re-enable a
+ * code flow: the app is built for the link flow.
  *
  *   Authentication > Sign In / Providers > Email:
  *     - Email provider ENABLED, "Allow new users to sign up" ON, and
@@ -37,22 +41,18 @@
  *       sender and templates. That is acceptable for launch. Do NOT
  *       configure custom SMTP.
  *
- *   Check items for the owner to confirm in the dashboard (not changes
- *   made by this task):
- *     - Authentication > Email Templates > Confirm signup: the template
- *       must send the 6-digit code, using the `{{ .Token }}` placeholder
- *       (NOT the magic-link `{{ .ConfirmationURL }}`). The code is sent
- *       by Supabase Auth by email only — it is never returned to,
- *       displayed by, stored in, or logged by the app.
- *     - Authentication > Email > OTP expiry: 900 seconds (15 minutes),
- *       matching the backend's verification window.
+ *   Authentication > URL Configuration (must be set for the link to
+ *   return to the live app — the old Site URL was http://localhost:3000,
+ *   which broke the link on phones):
+ *     - Site URL: https://event-hpqn.onrender.com
+ *     - Redirect URLs: https://event-hpqn.onrender.com/**
  *
  *   Rate limits (in addition to the dashboard's built-in limits):
- *     - Supabase's built-in rate limits apply on top of the backend's
- *       own limits. The backend's `verifyEmail` / `resendVerificationCode`
- *       actions enforce a 5-attempt cap per code and a 60 s resend
- *       cooldown (HTTP 429); the client (`client/src/lib/auth.tsx`)
- *       additionally enforces a 60 s client-side resend cooldown.
+ *     - The backend's `resendVerificationEmail` action enforces a 60 s
+ *       resend cooldown per email (HTTP 429); the client
+ *       (`client/src/lib/auth.tsx`) additionally enforces a 60 s
+ *       client-side resend cooldown. There is no attempt cap: there is
+ *       no code to guess.
  * ---------------------------------------------------------------------------
  */
 

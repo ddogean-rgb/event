@@ -23,7 +23,7 @@ import mapaImg from "./assets/mapa-regiao.png";
 // `actionFields` do SDK do protótipo a partir dos esquemas zod do servidor.
 // Os limites aqui são os mesmos da validação do servidor (nome 2–80, cidade
 // 2–60, descrição 10–300/400, título 4–90, preço > 0, avaliação 2–60/3–600,
-// senha 6–72, código de 6 dígitos, mensagem 1–1000, convidados 1–5000).
+// senha 6–72, mensagem 1–1000, convidados 1–5000).
 const FIELDS = {
   addReview: {
     authorName: { name: "authorName", minLength: 2, maxLength: 60, required: true },
@@ -40,9 +40,6 @@ const FIELDS = {
     name: { name: "name", type: "text", minLength: 2, maxLength: 80, required: true },
     email: { name: "email", type: "email", maxLength: 120, required: true },
     password: { name: "password", type: "password", minLength: 6, maxLength: 72, required: true },
-  },
-  verifyEmail: {
-    code: { name: "code", type: "text", pattern: "[0-9]{6}", minLength: 6, maxLength: 6, required: true },
   },
   sendMessage: {
     text: { name: "text", type: "text", minLength: 1, maxLength: 1000, required: true },
@@ -272,13 +269,13 @@ function ptAuthError(e: unknown): string {
   const msg = e instanceof Error ? e.message : "Não foi possível completar a ação.";
   if (/invalid login credentials/i.test(msg)) return "E-mail ou senha incorretos.";
   if (/email not confirmed/i.test(msg))
-    return "E-mail ainda não confirmado. Verifique o código enviado para o seu e-mail.";
+    return "E-mail ainda não confirmado. Abra o e-mail que enviamos e toque no link de confirmação.";
   if (/user already registered/i.test(msg)) return "Já existe uma conta com este e-mail.";
   if (/password should be at least 6 characters/i.test(msg))
     return "A senha precisa ter pelo menos 6 caracteres.";
   if (/unable to validate email address/i.test(msg)) return "Informe um e-mail válido.";
-  if (/token has expired or is invalid/i.test(msg) || /otp expired/i.test(msg))
-    return "Código inválido ou expirado. Peça um novo código.";
+  if (/token has expired or is invalid/i.test(msg) || /otp expired/i.test(msg) || /expired/i.test(msg))
+    return "Link de confirmação inválido ou expirado. Peça um novo e-mail de confirmação.";
   if (/for security purposes, you can only request this after/i.test(msg))
     return "Aguarde um pouco antes de tentar de novo.";
   if (/email rate limit exceeded/i.test(msg))
@@ -632,8 +629,8 @@ export function App() {
 
   // Depois de entrar ou criar a conta, decide o destino quando o estado de
   // autenticação assentar: conta verificada abre "Minha conta"; caso
-  // contrário (ou sem sessão, ex. cadastro aguardando o OTP) abre a tela de
-  // verificação com o e-mail usado no login/cadastro.
+  // contrário (ou sem sessão, ex. cadastro aguardando a confirmação por
+  // link) abre a tela de verificação com o e-mail usado no login/cadastro.
   useEffect(() => {
     if (pendingAuthEmail == null || authLoading) return;
     const email = pendingAuthEmail;
@@ -649,8 +646,9 @@ export function App() {
     setAuthMode(null);
     setAccountOpen(false);
     setVerifyState(null);
-    // O cadastro acabou de enviar o código: o botão de reenvio já nasce em
-    // contagem regressiva de 60 s. No login, sem código recém-enviado, é 0.
+    // O cadastro acabou de enviar o e-mail de confirmação: o botão de
+    // reenvio já nasce em contagem regressiva de 60 s. No login, sem
+    // e-mail recém-enviado, é 0.
     if (resendCooldownSeconds > 0) {
       setVerifyState({ email, resendCooldownSeconds });
       return;
@@ -2340,7 +2338,7 @@ function CartView({
               <div className="mt-5 rounded-2xl px-3 py-3" style={{ background: "var(--sand)" }}>
                 <p className="text-sm font-semibold">Verifique seu e-mail para finalizar a compra</p>
                 <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
-                  Sua conta está logada, mas o e-mail ainda não foi confirmado com o código de verificação.
+                  Sua conta está logada, mas o e-mail ainda não foi confirmado. Abra o e-mail que enviamos e toque no link de confirmação.
                 </p>
                 <button type="button" onClick={onVerifyEmail} className="mt-3 rounded-full px-5 py-2.5 text-sm font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
                   Verificar e-mail
@@ -2413,8 +2411,8 @@ function AuthView({
   mode: "login" | "cadastro";
   onSwitchMode: (m: "login" | "cadastro") => void;
   // E-mail da conta + segundos restantes de espera antes de poder reenviar
-  // o código (60 logo após o cadastro, quando o código acabou de ser
-  // enviado; 0 no login).
+  // o e-mail de confirmação (60 logo após o cadastro, quando o e-mail
+  // acabou de ser enviado; 0 no login).
   onSuccess: (email: string, resendCooldownSeconds?: number) => void;
   onBack: () => void;
 }) {
@@ -2544,7 +2542,7 @@ function AuthView({
             </label>
             {error && <p className="mt-3 text-sm font-medium" style={{ color: "var(--accent)" }}>{error}</p>}
             <p className="mt-3 text-sm" style={{ color: "var(--dim)" }}>
-              Depois de criar a conta, você confirma este e-mail com um código de 6 dígitos para liberar anúncios, planos e compras.
+              Depois de criar a conta, enviamos um link de confirmação para este e-mail. Toque no link para liberar anúncios, planos e compras.
             </p>
             <button type="submit" disabled={register.isPending} className="mt-5 w-full rounded-full py-3 font-bold disabled:opacity-60" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
               {register.isPending ? "Criando conta…" : "Criar conta"}
@@ -2569,90 +2567,86 @@ function VerifyEmailView({
   onLater,
 }: {
   email: string;
-  // Segundos restantes de espera antes de poder reenviar o código (60 logo
-  // após o cadastro, quando o código acabou de ser enviado).
+  // Segundos restantes de espera antes de poder reenviar o e-mail de
+  // confirmação (60 logo após o cadastro, quando o e-mail acabou de ser
+  // enviado).
   initialCooldownSeconds?: number;
   onVerified: () => void;
   onLater: () => void;
 }) {
-  const { verifyOtp, resendOtp } = useAuth();
-  const [code, setCode] = useState("");
+  const { user, refreshVerification, resendConfirmationEmail, confirmationError } = useAuth();
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [checking, setChecking] = useState(false);
   const [cooldownLeft, setCooldownLeft] = useState(initialCooldownSeconds);
 
-  // Contagem regressiva de 60 s entre reenvios do código.
+  // Contagem regressiva de 60 s entre reenvios do e-mail de confirmação.
   useEffect(() => {
     if (cooldownLeft <= 0) return;
     const t = window.setTimeout(() => setCooldownLeft((s) => Math.max(0, s - 1)), 1000);
     return () => window.clearTimeout(t);
   }, [cooldownLeft]);
 
-  const verify = useMutation({
-    mutationFn: () => verifyOtp(email, code.trim()),
-    onSuccess: () => onVerified(),
-    onError: (e) => setError(ptAuthError(e)),
-  });
+  // Se a sessão ficou verificada (ex.: o link foi confirmado em outra
+  // aba ou neste mesmo navegador ao voltar do e-mail), fecha a tela.
+  const userVerified = user?.emailVerified ?? false;
+  useEffect(() => {
+    if (userVerified) onVerified();
+  }, [userVerified, onVerified]);
+
   const resend = useMutation({
-    mutationFn: () => resendOtp(email),
+    mutationFn: () => resendConfirmationEmail(email),
     onSuccess: (r) => {
-      setCode("");
       setError("");
-      setNotice("Novo código enviado para o seu e-mail. Ele vale por 15 minutos.");
+      setNotice("Novo e-mail de confirmação enviado. Abra o e-mail e toque no link.");
       setCooldownLeft(r.retryAfterSeconds > 0 ? r.retryAfterSeconds : 60);
     },
     onError: (e) => setError(ptAuthError(e)),
   });
 
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    if (!/^\d{6}$/.test(code.trim())) {
-      setError("Digite o código de 6 dígitos.");
-      return;
-    }
+  // "Já confirmei": relê a sessão do Supabase. O usuário pode ter tocado
+  // no link em outra aba ou em outro aparelho.
+  const checkNow = async () => {
+    setChecking(true);
     setError("");
-    verify.mutate();
+    setNotice("");
+    try {
+      const verified = await refreshVerification();
+      if (verified) {
+        onVerified();
+      } else {
+        setNotice("Ainda não confirmamos seu e-mail. Toque no link enviado para o seu e-mail ou peça um novo e-mail abaixo.");
+      }
+    } catch (e) {
+      setError(ptAuthError(e));
+    } finally {
+      setChecking(false);
+    }
   };
 
-  const inputCls = "mt-1 w-full rounded-xl border px-3 py-2.5 text-center text-2xl font-extrabold tracking-[0.4em]";
-  const inputStyle = { background: "var(--bg)", borderColor: "var(--border)", color: "var(--text)" } as const;
+  const shownError = error || confirmationError || "";
 
   return (
     <div className="pt-4">
       <div className="mx-auto mt-4 max-w-md rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }}>
         <h1 className="font-display text-2xl font-extrabold">Verifique seu e-mail</h1>
         <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
-          Enviamos um código de 6 dígitos para <strong style={{ color: "var(--text)" }}>{email}</strong>. Digite o código para confirmar que o e-mail é seu. O código vale por 15 minutos.
+          Enviamos um link de confirmação para <strong style={{ color: "var(--text)" }}>{email}</strong>. Abra o e-mail e toque no link para confirmar que o e-mail é seu.
         </p>
         <p className="mt-4 rounded-2xl px-4 py-3 text-sm" style={{ background: "var(--sand)" }}>
-          Não recebeu o código? Confira a caixa de spam ou toque em <strong>“Reenviar código”</strong> abaixo.
+          Não recebeu o e-mail? Confira a caixa de spam ou toque em <strong>“Reenviar e-mail”</strong> abaixo.
         </p>
 
-        <form onSubmit={submit} className="mt-5">
-          <label className="block">
-            <span className="text-sm font-semibold">Código de verificação</span>
-            <input
-              {...FIELDS.verifyEmail.code}
-              value={code}
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-              placeholder="000000"
-              inputMode="numeric"
-              autoComplete="one-time-code"
-              aria-label="Código de verificação de 6 dígitos"
-              className={inputCls}
-              style={inputStyle}
-            />
-          </label>
-          {error && <p className="mt-3 text-sm font-medium" style={{ color: "var(--accent)" }}>{error}</p>}
-          {notice && !error && <p className="mt-3 text-sm font-medium" style={{ color: "var(--dim)" }}>{notice}</p>}
-          <button type="submit" disabled={verify.isPending} className="mt-5 w-full rounded-full py-3 font-bold disabled:opacity-60" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
-            {verify.isPending ? "Verificando…" : "Verificar e-mail"}
-          </button>
-        </form>
+        {shownError && <p className="mt-3 text-sm font-medium" style={{ color: "var(--accent)" }}>{shownError}</p>}
+        {notice && !shownError && <p className="mt-3 text-sm font-medium" style={{ color: "var(--dim)" }}>{notice}</p>}
+
+        <button type="button" onClick={checkNow} disabled={checking} className="mt-5 w-full rounded-full py-3 font-bold disabled:opacity-60" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+          {checking ? "Verificando…" : "Já confirmei — verificar agora"}
+        </button>
 
         <div className="mt-4 flex flex-col items-center gap-2 text-sm">
           <button type="button" onClick={() => resend.mutate()} disabled={resend.isPending || cooldownLeft > 0} className="font-bold disabled:opacity-60" style={{ color: "var(--accent)" }}>
-            {resend.isPending ? "Enviando…" : cooldownLeft > 0 ? `Reenviar código em ${cooldownLeft}s` : "Reenviar código"}
+            {resend.isPending ? "Enviando…" : cooldownLeft > 0 ? `Reenviar e-mail em ${cooldownLeft}s` : "Reenviar e-mail"}
           </button>
           <button type="button" onClick={onLater} className="font-semibold" style={{ color: "var(--dim)" }}>
             Verificar depois

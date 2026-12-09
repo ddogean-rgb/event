@@ -78,7 +78,7 @@ paid tier, no paid add-on, no card required on either side.
 - [ ] `https://<name>.onrender.com/api/health` returns 200.
 - [ ] Open `https://<name>.onrender.com` — the app loads; register a test
       account and confirm the Supabase Auth confirmation email arrives
-      (6-digit OTP flow) instead of any demo code.
+      (link flow) instead of any demo code.
 - [ ] Create a test company + listing, add to cart, check the 10% fee math
       (Pix/card only, no boleto).
 

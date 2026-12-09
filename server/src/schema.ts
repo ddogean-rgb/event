@@ -26,13 +26,14 @@ import {
  * - App users live in the pre-existing `profiles` table; `profiles.id` is
  *   UUID = Supabase Auth user id. `password_hash`/`salt` and the
  *   prototype's own verification-code columns are GONE — passwords and
- *   OTP email live in Supabase Auth now.
+ *   the confirmation LINK email live in Supabase Auth now.
  * - `sessions` is kept (unused) — Supabase JWTs replace DB sessions.
  * - Ownership columns added (nullable so pre-existing rows stay valid):
  *   companies.owner_id, cart_items.user_id, favorites.user_id,
  *   orders.user_id, bookings.user_id, conversations.user_id,
  *   subscriptions.user_id.
- * - `email_otp_attempts` is new (verification rate-limit enforcement).
+ * - `email_otp_attempts` is new (60 s resend-cooldown state for the
+ *   confirmation-link email — see its comment below).
  * - NO foreign-key constraints are emitted by the migration (the
  *   pre-existing tables' constraints are whatever Supabase created);
  *   Drizzle `references()` below only documents intent and drives
@@ -94,8 +95,8 @@ const createdAtTz = () =>
  * never write them. See server/src/SCHEMA_NOTES.md.
  *
  * The prototype's own verification columns (verification_code_hash, …)
- * are gone: Supabase Auth sends the real 6-digit OTP email; the code is
- * never stored here. OTP rate-limit state lives in email_otp_attempts.
+ * are gone: Supabase Auth sends the confirmation LINK email; no code is
+ * ever stored here. Resend-cooldown state lives in email_otp_attempts.
  * `password_hash`/`salt` are gone too — passwords live in Supabase Auth.
  *
  * NOTE: the live table has NO `email` column. The migration adds it
@@ -432,7 +433,14 @@ export const blockedDates = pgTable(
   ],
 );
 
-/** OTP rate-limit state for Supabase email verification (server-side). */
+/**
+ * Resend-cooldown state for Supabase email verification (server-side).
+ * Only `lastSentAt` is used: `resendVerificationEmail` enforces the 60 s
+ * cooldown per email. The legacy `attempts` / `windowStartedAt` columns
+ * counted 6-digit-code attempts; there is no code anymore (link flow),
+ * so they are kept in the table only for migration compatibility and are
+ * never read or written. No migration change is needed for this.
+ */
 export const emailOtpAttempts = pgTable(
   "email_otp_attempts",
   {

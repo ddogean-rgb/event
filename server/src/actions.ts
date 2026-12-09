@@ -94,8 +94,6 @@ const kindEnum = z.enum(["aluguel", "servico", "venda"]);
 const paymentMethodEnum = z.enum(["pix", "cartao"]);
 
 const VERIFICATION_RESEND_COOLDOWN_MS = 60 * 1000;
-const OTP_MAX_ATTEMPTS = 5;
-const OTP_WINDOW_MS = 60 * 60 * 1000;
 
 const iso = (v: number | Date | null | undefined): string | null =>
   v == null ? null : v instanceof Date ? v.toISOString() : new Date(v).toISOString();
@@ -1082,8 +1080,8 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
 
   registerUser: {
     // Contract (Auth builder): { name, email, supabaseUserId } — NO password.
-    // Supabase Auth already sent the OTP; this action NEVER issues its own
-    // code or email. Two accepted call shapes:
+    // Supabase Auth already sent the confirmation LINK email; this action
+    // NEVER issues its own code or email. Two accepted call shapes:
     // (a) authenticated (JWT present): authUser.id must equal supabaseUserId;
     // (b) unauthenticated, straight after signUp — Supabase returns NO
     //     session until the email is verified, so the client cannot send a
@@ -1170,85 +1168,12 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
     },
   },
 
-  verifyEmail: {
-    // { email, code } — verified via Supabase Auth OTP (type 'signup').
-    // 5 failed attempts per email per hour (email_otp_attempts) -> 429.
-    // The code is NEVER returned or logged. On success returns the session
-    // when Supabase returns one.
-    schema: z.object({
-      email: z
-        .string()
-        .trim()
-        .email("Informe um e-mail válido.")
-        .max(120)
-        .transform((s) => s.toLowerCase()),
-      code: z
-        .string()
-        .trim()
-        .regex(/^\d{6}$/, "O código tem 6 dígitos."),
-    }),
-    handler: async (args, ctx) => {
-      const email = args.email;
-      const now = Date.now();
-      const otp = await getOrCreateOtpRow(ctx.db, email);
-      let attempts = otp.attempts;
-      if (
-        otp.windowStartedAt == null ||
-        now - otp.windowStartedAt > OTP_WINDOW_MS
-      ) {
-        await ctx.db
-          .update(schema.emailOtpAttempts)
-          .set({ attempts: 0, windowStartedAt: now })
-          .where(eq(schema.emailOtpAttempts.email, email));
-        attempts = 0;
-      }
-      if (attempts >= OTP_MAX_ATTEMPTS) {
-        const retryAfterSeconds = Math.max(
-          1,
-          Math.ceil(
-            ((otp.windowStartedAt ?? now) + OTP_WINDOW_MS - now) / 1000,
-          ),
-        );
-        throw rateLimited(
-          "Você tentou muitas vezes. Peça um novo código para continuar.",
-          { retryAfterSeconds },
-        );
-      }
-      const { data, error } = await getSupabaseAnon().auth.verifyOtp({
-        email,
-        token: args.code,
-        type: "signup",
-      });
-      if (error || !data.user) {
-        const next = attempts + 1;
-        await ctx.db
-          .update(schema.emailOtpAttempts)
-          .set({ attempts: next })
-          .where(eq(schema.emailOtpAttempts.email, email));
-        throw new ApiError(
-          400,
-          next >= OTP_MAX_ATTEMPTS
-            ? "Código incorreto. Você atingiu o limite de tentativas — peça um novo código."
-            : "Código incorreto ou expirado.",
-        );
-      }
-      await ctx.db
-        .update(schema.emailOtpAttempts)
-        .set({ attempts: 0 })
-        .where(eq(schema.emailOtpAttempts.email, email));
-      const row = await upsertProfileFromAuth(ctx.db, {
-        id: data.user.id,
-        email: data.user.email ?? email,
-        name: null,
-        emailVerifiedAt: Date.now(),
-      });
-      return { user: toUserOut(row), session: data.session ?? null };
-    },
-  },
-
-  resendVerificationCode: {
-    // { email } — 60 s cooldown per email (email_otp_attempts.last_sent_at).
-    // 429 with retryAfterSeconds when too soon. Never returns a code.
+  resendVerificationEmail: {
+    // { email } — reenvia o e-mail de confirmação com o LINK (template
+    // padrão do Supabase — o e-mail NÃO contém código; o link aponta para
+    // a Site URL do projeto, o app real). 60 s cooldown per email
+    // (email_otp_attempts.last_sent_at). 429 with retryAfterSeconds when
+    // too soon.
     schema: z.object({
       email: z
         .string()
@@ -1260,16 +1185,16 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
     handler: async (args, ctx) => {
       const email = args.email;
       const now = Date.now();
-      const otp = await getOrCreateOtpRow(ctx.db, email);
+      const cooldown = await getOrCreateOtpRow(ctx.db, email);
       if (
-        otp.lastSentAt != null &&
-        now - otp.lastSentAt < VERIFICATION_RESEND_COOLDOWN_MS
+        cooldown.lastSentAt != null &&
+        now - cooldown.lastSentAt < VERIFICATION_RESEND_COOLDOWN_MS
       ) {
         const retryAfterSeconds = Math.ceil(
-          (VERIFICATION_RESEND_COOLDOWN_MS - (now - otp.lastSentAt)) / 1000,
+          (VERIFICATION_RESEND_COOLDOWN_MS - (now - cooldown.lastSentAt)) / 1000,
         );
         throw rateLimited(
-          `Aguarde ${retryAfterSeconds} ${retryAfterSeconds === 1 ? "segundo" : "segundos"} para pedir um novo código.`,
+          `Aguarde ${retryAfterSeconds} ${retryAfterSeconds === 1 ? "segundo" : "segundos"} para pedir um novo e-mail de confirmação.`,
           { retryAfterSeconds },
         );
       }
@@ -1517,15 +1442,22 @@ export const ACTIONS: Record<string, { schema: z.ZodType; handler: ActionHandler
 };
 
 /* ------------------------------------------------------------------ */
-/* Auth helpers (used by registerUser / login / verifyEmail)           */
+/* Auth helpers (used by registerUser / login)                         */
 /* ------------------------------------------------------------------ */
 
-type OtpRow = typeof schema.emailOtpAttempts.$inferSelect;
+type ResendCooldownRow = typeof schema.emailOtpAttempts.$inferSelect;
 
-async function getOrCreateOtpRow(db: Db, email: string): Promise<OtpRow> {
+// One row per email, tracking only the last confirmation-link email sent
+// (60 s resend cooldown). The legacy `attempts` / `window_started_at`
+// columns stay in the table (migration compatibility) but are no longer
+// read or written: there is no code to count attempts for.
+async function getOrCreateOtpRow(
+  db: Db,
+  email: string,
+): Promise<ResendCooldownRow> {
   await db
     .insert(schema.emailOtpAttempts)
-    .values({ email, attempts: 0, windowStartedAt: Date.now() })
+    .values({ email })
     .onConflictDoNothing();
   const rows = await db
     .select()

@@ -276,9 +276,11 @@ export interface AuthResult {
 
 // ---------------------------------------------------------------------------
 // API: as 31 ações do protótipo, com os mesmos nomes e argumentos.
-// As ações de auth (registerUser/login/verifyEmail/resendVerificationCode/
+// As ações de auth (registerUser/login/resendVerificationEmail/
 // getCurrentUser/logout) são usadas pelo módulo de Auth (lib/auth.tsx); a
-// tela usa useAuth() e nunca chama essas ações diretamente.
+// tela usa useAuth() e nunca chama essas ações diretamente. A verificação
+// de e-mail é por LINK (não há ação verifyEmail: o link de confirmação do
+// Supabase estabelece a sessão direto no cliente).
 // ---------------------------------------------------------------------------
 
 export type EmptyArgs = Record<string, never>;
@@ -360,8 +362,7 @@ export interface Api {
     supabaseUserId?: string;
   }): Promise<AuthResult>;
   login(args: { email: string; password: string }): Promise<AuthResult>;
-  verifyEmail(args: { email: string; code: string }): Promise<AuthResult>;
-  resendVerificationCode(args: {
+  resendVerificationEmail(args: {
     email: string;
   }): Promise<{ retryAfterSeconds?: number }>;
   getCurrentUser(args: { token: string }): Promise<{ user: UserOut | null }>;
@@ -410,8 +411,7 @@ export const api: Api = {
   sendMessage: (args) => callAction("sendMessage", args),
   registerUser: (args) => callAction("registerUser", args),
   login: (args) => callAction("login", args),
-  verifyEmail: (args) => callAction("verifyEmail", args),
-  resendVerificationCode: (args) => callAction("resendVerificationCode", args),
+  resendVerificationEmail: (args) => callAction("resendVerificationEmail", args),
   getCurrentUser: (args) => callAction("getCurrentUser", args),
   logout: (args) => callAction("logout", args),
   getListingReviews: (args) => callAction("getListingReviews", args),
